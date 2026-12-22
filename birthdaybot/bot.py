@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tempfile
 from datetime import date, datetime
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -14,7 +16,7 @@ from .config import Config
 from .dates import (
     MINUTES_IN_DAY, BirthDate, format_offset, next_birthday, parse_birth_date, parse_offset, parse_price, parse_time_of_day,
 )
-from .db import Database, Person, Session
+from .db import MAX_IMPORT_BYTES, Database, Person, Session
 from .logs import current_log_path, tail_records, total_size
 from .scheduler import ReminderScheduler
 from .telegram import TelegramAPI, TelegramError
@@ -28,6 +30,9 @@ COMMANDS = [
     ("add", "Добавить человека"),
     ("alerts", "Настройка напоминаний"),
     ("cancel", "Отменить ввод"),
+    ("db", "База данных"),
+    ("export", "Скачать базу"),
+    ("import", "Импорт людей"),
     ("help", "Помощь"),
 ]
 DEV_COMMANDS = COMMANDS + [("test_alert", "Тестовое напоминание"), ("logs", "Логи бота")]
@@ -131,6 +136,11 @@ class BirthdayBot:
             await self.on_command(uid, chat_id, cmd, sess)
             return
 
+        if sess.state in ("import:file", "import:confirm"):
+            await self.api.delete_message(chat_id, msg["message_id"])
+            await self.on_import_message(uid, chat_id, sess, msg, text)
+            return
+
         if not sess.state:
             # не ждём ввода — просто покажем меню новой панелью
             await self.show(uid, chat_id, sess, self.menu_screen(uid), new=True)
@@ -143,7 +153,7 @@ class BirthdayBot:
         await self.on_input(uid, chat_id, sess, text)
 
     async def on_command(self, uid: int, chat_id: int, cmd: str, sess: Session) -> None:
-        sess.state, sess.data = None, {}
+        self._reset_dialog(sess)
         if cmd in ("start", "menu"):
             screen = self.menu_screen(uid)
         elif cmd == "help":
@@ -157,6 +167,14 @@ class BirthdayBot:
             screen = self.alerts_screen()
         elif cmd == "cancel":
             screen = self.menu_screen(uid, "Ввод отменён.")
+        elif cmd == "db":
+            screen = self.db_screen()
+        elif cmd == "export":
+            notice = await self.send_db_backup(chat_id)
+            screen = self.db_screen(notice)
+        elif cmd == "import":
+            sess.state, sess.data = "import:file", {}
+            screen = screens.import_prompt()
         elif cmd == "test_alert":
             if not self.cfg.is_dev(uid):
                 screen = self.menu_screen(uid, "⛔ Тестовые алерты доступны только DEV_ADMIN.")
@@ -205,13 +223,16 @@ class BirthdayBot:
             head = "p" if head == "rp" else "l"
             arg = arg if head == "p" else "up:0"
 
+        if sess.state and str(sess.state).startswith("import:") and head not in ("dbi", "dbc"):
+            self._reset_dialog(sess)
+
         if head == "m":
-            sess.state, sess.data = None, {}
+            self._reset_dialog(sess)
             screen = self.menu_screen(uid)
         elif head == "h":
             screen = screens.help_screen(self.cfg.is_dev(uid))
         elif head == "cancel":
-            sess.state, sess.data = None, {}
+            self._reset_dialog(sess)
             screen = self.menu_screen(uid, "Отменено.")
         elif head == "l":
             sort, _, page = arg.partition(":")
@@ -290,6 +311,18 @@ class BirthdayBot:
             else:
                 await self.api.answer_callback(cq["id"], "⛔ Только для DEV_ADMIN", show_alert=True)
                 return
+        elif head == "db":
+            self._reset_dialog(sess)
+            screen = self.db_screen()
+        elif head == "dbx":
+            toast = await self.send_db_backup(chat_id)
+            screen = self.db_screen(toast)
+        elif head == "dbi":
+            self._reset_dialog(sess)
+            sess.state, sess.data = "import:file", {}
+            screen = screens.import_prompt()
+        elif head == "dbc":
+            screen, toast = self.confirm_import(uid, sess)
         else:
             screen = self.menu_screen(uid)
 
@@ -455,6 +488,149 @@ class BirthdayBot:
             log.warning("Не удалось отправить лог: %s", e)
             return "Не удалось отправить файл"
         return "📥 Файл отправлен"
+
+    # -- база: экспорт / импорт (все админы) ---------------------------------
+    def db_screen(self, notice: Optional[str] = None) -> Screen:
+        return screens.db_screen(len(self.db.list_people()), self.db.path.name, notice)
+
+    def _cleanup_import(self, sess: Session) -> None:
+        raw = (sess.data or {}).get("import_path")
+        if not raw:
+            return
+        path = Path(raw)
+        try:
+            if path.is_file():
+                path.unlink()
+            parent = path.parent
+            if parent.name.startswith("bb-import-") and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError as e:
+            log.warning("Не удалось удалить временный файл импорта %s: %s", path, e)
+        sess.data.pop("import_path", None)
+
+    def _reset_dialog(self, sess: Session) -> None:
+        self._cleanup_import(sess)
+        sess.state, sess.data = None, {}
+
+    def _import_dir(self) -> Path:
+        root = self.db.path.parent if str(self.db.path) != ":memory:" else Path(tempfile.gettempdir())
+        root.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="bb-import-", dir=str(root)))
+
+    async def send_db_backup(self, chat_id: int) -> str:
+        tmp_dir: Optional[Path] = None
+        try:
+            stamp = self.now().strftime("%Y%m%d-%H%M")
+            filename = f"birthdays-{stamp}.db"
+            parent = self.db.path.parent if str(self.db.path) != ":memory:" else Path(tempfile.gettempdir())
+            parent.mkdir(parents=True, exist_ok=True)
+            tmp_dir = Path(tempfile.mkdtemp(prefix="bb-export-", dir=str(parent)))
+            dest = tmp_dir / filename
+            self.db.backup_to(dest)
+            size_kb = max(1, dest.stat().st_size // 1024)
+            await self.api.send_document(
+                chat_id, str(dest), filename=filename,
+                caption=f"🗄 {filename} · {size_kb} КБ · людей: {len(self.db.list_people())}",
+                mime_type="application/octet-stream",
+            )
+        except (TelegramError, httpx.HTTPError, OSError, ValueError) as e:
+            log.warning("Не удалось отправить базу: %s", e)
+            return "Не удалось отправить файл базы"
+        finally:
+            if tmp_dir is not None:
+                for child in tmp_dir.glob("*"):
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+                try:
+                    tmp_dir.rmdir()
+                except OSError:
+                    pass
+        return "📥 Файл базы отправлен"
+
+    async def on_import_message(self, uid: int, chat_id: int, sess: Session, msg: dict, text: str) -> None:
+        doc = msg.get("document")
+        if not doc:
+            if sess.state == "import:confirm" and sess.data.get("import_path"):
+                name = str(sess.data.get("import_name") or "upload.db")
+                try:
+                    preview = self.db.import_people(sess.data["import_path"], dry_run=True, today=self.today())
+                    screen = screens.import_confirm(name, preview.in_file, preview.added, preview.updated,
+                                                    preview.skipped, preview.invalid)
+                except ValueError:
+                    screen = screens.import_prompt("Пришли файл базы документом. Чтобы заменить файл, загрузи новый.")
+            else:
+                screen = screens.import_prompt("Пришли файл базы документом, а не текстом.")
+            await self.show(uid, chat_id, sess, screen)
+            return
+        try:
+            screen = await self._accept_import_file(sess, doc)
+        except ValueError as e:
+            self._cleanup_import(sess)
+            sess.state, sess.data = "import:file", {}
+            screen = screens.import_prompt(str(e))
+        except (TelegramError, httpx.HTTPError, OSError) as e:
+            log.warning("Импорт: не удалось получить файл: %s", e)
+            self._cleanup_import(sess)
+            sess.state, sess.data = "import:file", {}
+            screen = screens.import_prompt("Не удалось скачать файл. Попробуй ещё раз.")
+        await self.show(uid, chat_id, sess, screen)
+
+    async def _accept_import_file(self, sess: Session, doc: dict) -> Screen:
+        size = int(doc.get("file_size") or 0)
+        if size > MAX_IMPORT_BYTES:
+            raise ValueError("Файл слишком большой (максимум 20 МБ)")
+        filename = str(doc.get("file_name") or "upload.db")
+        file_id = doc.get("file_id")
+        if not file_id:
+            raise ValueError("В сообщении нет файла")
+        info = await self.api.get_file(str(file_id))
+        remote = info.get("file_path")
+        if not remote:
+            raise ValueError("Telegram не отдал путь к файлу")
+        remote_size = int(info.get("file_size") or size or 0)
+        if remote_size > MAX_IMPORT_BYTES:
+            raise ValueError("Файл слишком большой (максимум 20 МБ)")
+
+        self._cleanup_import(sess)
+        tmp_dir = self._import_dir()
+        dest = tmp_dir / "upload.db"
+        sess.data = {"import_path": str(dest), "import_name": filename}
+        await self.api.download_file(str(remote), dest)
+        if dest.stat().st_size > MAX_IMPORT_BYTES:
+            raise ValueError("Файл слишком большой (максимум 20 МБ)")
+
+        preview = self.db.import_people(dest, dry_run=True, today=self.today())
+        sess.state = "import:confirm"
+        sess.data = {
+            "import_path": str(dest),
+            "import_name": filename,
+            "import_count": preview.in_file,
+        }
+        return screens.import_confirm(filename, preview.in_file, preview.added, preview.updated,
+                                      preview.skipped, preview.invalid)
+
+    def confirm_import(self, uid: int, sess: Session) -> tuple[Screen, Optional[str]]:
+        if sess.state != "import:confirm":
+            return self.db_screen("Сначала загрузи файл базы."), None
+        raw = sess.data.get("import_path")
+        if not raw or not Path(raw).is_file():
+            self._reset_dialog(sess)
+            return screens.import_prompt("Файл импорта больше недоступен. Пришли его ещё раз."), None
+        try:
+            result = self.db.import_people(raw, today=self.today())
+        except ValueError as e:
+            self._reset_dialog(sess)
+            return screens.import_prompt(str(e)), None
+        except Exception:
+            log.exception("Импорт базы не удался")
+            self._reset_dialog(sess)
+            return self.db_screen("Не удалось импортировать людей. Живая база не изменена."), None
+        notice = screens.import_result_notice(result.added, result.updated, result.skipped, result.invalid)
+        self._reset_dialog(sess)
+        log.info("Импорт людей пользователем %s: %s", uid, result.summary())
+        return self.db_screen(notice), "Импорт завершён"
 
     # -- вспомогательное -----------------------------------------------------
     def menu_screen(self, uid: int, notice: Optional[str] = None) -> Screen:
