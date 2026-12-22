@@ -23,8 +23,22 @@ class FakeTelegram:
         self.calls: list[tuple[str, dict]] = []
         self.rich_supported = rich_supported
         self.next_id = 100
+        self.files: dict[str, bytes] = {}
+        self.file_paths: dict[str, str] = {}
+
+    def add_file(self, file_id: str, content: bytes, path: str = "documents/upload.db") -> None:
+        self.files[file_id] = content
+        self.file_paths[file_id] = path
 
     def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and "/file/bot" in str(request.url.path):
+            remote = str(request.url.path).split("/file/bot", 1)[-1]
+            remote = remote.split("/", 1)[-1] if "/" in remote else remote
+            self.calls.append(("downloadFile", {"path": remote}))
+            for fid, fpath in self.file_paths.items():
+                if fpath == remote:
+                    return httpx.Response(200, content=self.files[fid])
+            return httpx.Response(404, content=b"not found")
         method = request.url.path.rsplit("/", 1)[-1]
         ctype = request.headers.get("content-type", "")
         body = {"_multipart": request.content} if ctype.startswith("multipart/") else json.loads(request.content or b"{}")
@@ -36,6 +50,14 @@ class FakeTelegram:
             return httpx.Response(200, json={"ok": True, "result": {"message_id": self.next_id, "chat": {"id": body["chat_id"]}}})
         if method == "getMe":
             return httpx.Response(200, json={"ok": True, "result": {"id": 1, "username": "TestBirthdayBot"}})
+        if method == "getFile":
+            fid = body["file_id"]
+            path = self.file_paths.get(fid)
+            if not path:
+                return httpx.Response(400, json={"ok": False, "error_code": 400, "description": "file not found"})
+            return httpx.Response(200, json={"ok": True, "result": {
+                "file_id": fid, "file_path": path, "file_size": len(self.files[fid]),
+            }})
         return httpx.Response(200, json={"ok": True, "result": True})
 
     def methods(self):
@@ -61,6 +83,13 @@ def msg(uid, text, mid=1):
 def cb(uid, data, mid=101):
     return {"update_id": 5, "callback_query": {"id": "cq", "from": {"id": uid}, "data": data,
                                                   "message": {"message_id": mid, "chat": {"id": uid, "type": "private"}}}}
+
+
+def doc(uid, file_id, file_name="birthdays.db", file_size=100, mid=9):
+    return {"update_id": mid, "message": {
+        "message_id": mid, "from": {"id": uid}, "chat": {"id": uid, "type": "private"},
+        "document": {"file_id": file_id, "file_name": file_name, "file_size": file_size},
+    }}
 
 
 def run(coro):

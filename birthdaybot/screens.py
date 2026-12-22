@@ -61,7 +61,7 @@ def main_menu(people: list[Person], today: date, is_dev: bool, notice: Optional[
     else:
         s.add(Para("Пока никого нет — нажми <b>«Добавить»</b>."))
     s.row(Button("📋 Список", "l:up:0", "primary"), Button("➕ Добавить", "a", "success"))
-    s.row(Button("⏰ Алерты", "al"), Button("ℹ️ Помощь", "h"))
+    s.row(Button("⏰ Алерты", "al"), Button("🗄 База", "db"), Button("ℹ️ Помощь", "h"))
     if is_dev:
         s.row(Button("🧪 Тестовый алерт", "t", "danger"), Button("📜 Логи", "lg:all:20"))
     return s
@@ -77,6 +77,9 @@ def help_screen(is_dev: bool) -> Screen:
         ["/add", "добавить человека"],
         ["/alerts", "настройка напоминаний"],
         ["/cancel", "отменить ввод"],
+        ["/db", "экспорт и импорт базы"],
+        ["/export", "скачать файл базы"],
+        ["/import", "импорт людей из файла базы"],
     ] + ([["/test_alert", "тестовое напоминание (dev)"], ["/logs", "логи бота (dev)"]] if is_dev else [])))
     s.add(Para("Дата: <code>ДД.ММ.ГГГГ</code> или <code>ДД.ММ</code>, если год неизвестен. "
                "Цена: <code>1500</code>, <code>2к</code>. Алерты: <code>7d</code>, <code>1d 12h</code>, "
@@ -340,3 +343,59 @@ def logs_screen(records: list[str], level: str, count: int, *, file_name: Option
     s.row(Button("🔄 Обновить", f"lg:{level}:{count}"), Button("📥 Скачать файл", "lgd", "success"))
     s.row(BACK_MENU)
     return s
+
+
+# -- база данных ------------------------------------------------------------
+
+def db_screen(people_count: int, db_name: str, notice: Optional[str] = None) -> Screen:
+    s = Screen()
+    s.add(Heading("🗄 База данных", 2))
+    if notice:
+        s.add(Quote(notice))
+    s.add(Para(f"Файл: <code>{esc(db_name)}</code> · людей в списке: <b>{people_count}</b>"))
+    s.add(Para("Можно скачать согласованную копию текущей SQLite-базы или загрузить файл "
+               "такого же формата и импортировать из него всех людей."))
+    s.add(Footer("Импорт добавляет новых людей и обновляет совпадения по имени и дате. "
+                 "Настройки напоминаний не меняются."))
+    s.row(Button("📥 Скачать базу", "dbx", "success"), Button("📤 Импорт людей", "dbi", "primary"))
+    s.row(BACK_MENU)
+    return s
+
+
+def import_prompt(error: Optional[str] = None) -> Screen:
+    s = Screen()
+    s.add(Heading("📤 Импорт людей", 2))
+    if error:
+        s.add(Quote(f"⚠️ {esc(error)}"))
+    s.add(Para("Пришли файл базы SQLite (<code>.db</code>), из которого нужно забрать людей. "
+               "Подойдёт копия, скачанная через «Скачать базу»."))
+    s.add(Footer("Живая база пока не меняется: сначала проверка файла, потом подтверждение."))
+    s.row(Button("⬅️ Назад", "db"), CANCEL)
+    return s
+
+
+def import_confirm(filename: str, in_file: int, added: int, updated: int, skipped: int,
+                   invalid: int) -> Screen:
+    s = Screen()
+    s.add(Heading("📤 Импортировать людей?", 2))
+    s.add(Para(f"Файл: <code>{esc(filename)}</code>"))
+    rows = [
+        ["Людей в файле", str(in_file)],
+        ["Будет добавлено", str(added)],
+        ["Будет обновлено", str(updated)],
+        ["Без изменений", str(skipped)],
+    ]
+    if invalid:
+        rows.append(["Строк с ошибкой", str(invalid)])
+    s.add(Table([], rows, align=["left", "right"], header=False))
+    s.add(Para("Совпадение — то же имя и дата рождения. Существующие карточки обновятся, "
+               "новые добавятся. Это действие нельзя отменить автоматически."))
+    s.row(Button("✅ Импортировать", "dbc", "success"), Button("✖️ Отмена", "db", "danger"))
+    return s
+
+
+def import_result_notice(added: int, updated: int, skipped: int, invalid: int) -> str:
+    parts = [f"добавлено {added}", f"обновлено {updated}", f"без изменений {skipped}"]
+    if invalid:
+        parts.append(f"пропущено с ошибкой {invalid}")
+    return "✅ Импорт завершён: " + ", ".join(parts) + "."

@@ -32,7 +32,9 @@ class TelegramError(Exception):
 class TelegramAPI:
     def __init__(self, token: str, base_url: str = "https://api.telegram.org",
                  transport: Optional[httpx.AsyncBaseTransport] = None):
-        self._url = f"{base_url}/bot{token}/"
+        self._base = base_url.rstrip("/")
+        self._token = token
+        self._url = f"{self._base}/bot{token}/"
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(70.0, connect=15.0), transport=transport)
 
     async def close(self) -> None:
@@ -118,8 +120,8 @@ class TelegramAPI:
                         scope=scope)
 
     async def send_document(self, chat_id: int, path: str, filename: Optional[str] = None,
-                            caption: Optional[str] = None) -> dict:
-        """sendDocument (multipart): отправка файла, например текущего лога."""
+                            caption: Optional[str] = None, mime_type: str = "text/plain") -> dict:
+        """sendDocument (multipart): отправка файла, например текущего лога или копии базы."""
         with open(path, "rb") as fh:
             content = fh.read()
         data = {"chat_id": str(chat_id)}
@@ -127,12 +129,28 @@ class TelegramAPI:
             data["caption"] = caption
         resp = await self._client.post(self._url + "sendDocument", data=data,
                                        files={"document": (filename or os.path.basename(path), content,
-                                                           "text/plain")})
+                                                           mime_type)})
         body = resp.json()
         if not body.get("ok"):
             raise TelegramError("sendDocument", int(body.get("error_code", resp.status_code)),
                                 body.get("description", ""))
         return body["result"]
+
+    async def get_file(self, file_id: str) -> dict:
+        return await self.call("getFile", file_id=file_id)
+
+    async def download_file(self, file_path: str, dest: str | os.PathLike) -> None:
+        """Скачать файл, ранее загруженный в Telegram (getFile → file_path)."""
+        url = f"{self._base}/file/bot{self._token}/{file_path.lstrip('/')}"
+        resp = await self._client.get(url)
+        if resp.status_code != 200:
+            raise TelegramError("downloadFile", resp.status_code, resp.text[:200])
+        dest_path = os.fspath(dest)
+        parent = os.path.dirname(dest_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(dest_path, "wb") as fh:
+            fh.write(resp.content)
 
     async def get_me(self) -> dict:
         return await self.call("getMe")
